@@ -1,6 +1,6 @@
 use egui::{Sense, Ui};
 
-use crate::{dock_area::state::State, DockArea, SurfaceIndex, TabViewer};
+use crate::{DockArea, SurfaceIndex, TabViewer, dock_area::state::State};
 
 impl<Tab> DockArea<'_, Tab> {
     pub(super) fn show_root_surface_inside(

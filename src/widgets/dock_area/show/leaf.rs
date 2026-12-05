@@ -1,24 +1,28 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    emath::TSTransform, epaint::TextShape, lerp, pos2, vec2, Align, Align2, Button, Color32,
-    CornerRadius, CursorIcon, Frame, Id, Key, LayerId, Layout, NumExt, Order, Popup,
-    PopupCloseBehavior, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle,
-    Ui, UiBuilder, Vec2, WidgetText,
+    Align, Align2, Button, Color32, CornerRadius, CursorIcon, Frame, Id, Key, LayerId, Layout,
+    NumExt, Order, Popup, PopupCloseBehavior, Rect, Response, Role, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit,
+    emath::TSTransform, epaint::TextShape, lerp, pos2, vec2,
 };
 
+use crate::NodePath;
 use crate::dock_area::tab_removal::{ForcedRemoval, TabRemoval};
 use crate::node::LeafNode;
 use crate::tab_viewer::OnCloseResponse;
-use crate::NodePath;
 use crate::{
+    DockArea, Node, NodeIndex, Style, SurfaceIndex, TabAddAlign, TabIndex, TabStyle, TabViewer,
     dock_area::{
         drag_and_drop::{DragData, DragDropState, HoverData, TreeComponent},
         state::State,
     },
     utils::{fade_visuals, rect_set_size_centered, rect_stroke_box},
-    DockArea, Node, NodeIndex, Style, SurfaceIndex, TabAddAlign, TabIndex, TabStyle, TabViewer,
 };
+
+fn tab_body_id(dock_area_id: Id, path: NodePath, tab_id: Id) -> Id {
+    dock_area_id.with((path.surface, "surface")).with(tab_id)
+}
 
 impl<Tab> DockArea<'_, Tab> {
     pub(super) fn show_leaf(
@@ -53,14 +57,27 @@ impl<Tab> DockArea<'_, Tab> {
         if self.dock_state[path].tabs_count() == 0 {
             return;
         }
-        let tabbar_rect = self.tab_bar(
-            ui,
-            state,
-            path,
-            tab_viewer,
-            fade_style.map(|(style, _)| style),
-            collapsed,
-        );
+
+        let leaf = self
+            .dock_state
+            .leaf(path)
+            .expect("This node must be a leaf");
+        let tab_bar_hidden = self.hidable_tab_bars && leaf.tab_bar_hidden;
+        let style = fade_style.map(|(style, _)| style);
+
+        let tabbar_rect = if !tab_bar_hidden {
+            self.tab_bar(ui, state, path, tab_viewer, style, collapsed)
+        } else {
+            // use the top margin of the tab body as a tab bar
+            let style = style.unwrap_or_else(|| self.style.as_ref().unwrap());
+            let drag_height = style
+                .tab
+                .tab_body
+                .hidden_tab_bar_drag_height
+                .unwrap_or(style.tab.tab_body.inner_margin.top as f32);
+            let drag_size = vec2(ui.available_width(), drag_height);
+            Rect::from_min_size(ui.cursor().min, drag_size)
+        };
         self.tab_body(
             ui,
             state,
@@ -72,6 +89,10 @@ impl<Tab> DockArea<'_, Tab> {
             collapsed,
         );
 
+        if tab_bar_hidden {
+            self.hidden_tab_bar_controls(ui, state, path, tabbar_rect, style);
+        }
+
         let tabs = self.dock_state[path]
             .tabs_mut()
             .expect("This node must be a leaf here");
@@ -81,6 +102,120 @@ impl<Tab> DockArea<'_, Tab> {
                     (path, TabIndex(tab_index)).into(),
                     ForcedRemoval(true),
                 ));
+            }
+        }
+    }
+
+    /// Draws controls for the hidden tab bar: a triangle button to show it,
+    /// a right-click context menu, and drag handling on the top margin.
+    fn hidden_tab_bar_controls(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut State,
+        path: NodePath,
+        tabbar_rect: Rect,
+        fade_style: Option<&Style>,
+    ) {
+        let style = fade_style.unwrap_or_else(|| self.style.as_ref().unwrap());
+        let btn_size = style.buttons.show_tab_bar_size;
+        let btn_expand = style.buttons.show_tab_bar_hover_expand;
+        let btn_color = style.buttons.show_tab_bar_color;
+        let btn_active_color = style.buttons.show_tab_bar_active_color;
+
+        // register the drag area first so the button takes priority over it
+        let drag_id = self
+            .id
+            .with((path.surface, "surface"))
+            .with((path.node, "node"))
+            .with("hidden_tab_bar_drag");
+        let drag_response = ui.interact(tabbar_rect, drag_id, Sense::click_and_drag());
+
+        // triangle button in the top-left corner to show the tab bar
+        let btn_rect = Rect::from_min_size(tabbar_rect.left_top(), Vec2::splat(btn_size));
+        let btn_id = self
+            .id
+            .with((path.surface, "surface"))
+            .with((path.node, "node"))
+            .with("show_tab_bar_btn");
+        let btn_response = ui.interact(btn_rect, btn_id, Sense::click());
+        btn_response.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                ui.is_enabled(),
+                &self
+                    .dock_state
+                    .translations
+                    .tab_context_menu
+                    .show_tab_bar_button,
+            )
+        });
+        let (draw_rect, color) = if btn_response.hovered() {
+            let expanded_size = Vec2::splat(btn_size + btn_expand);
+            (
+                Rect::from_min_size(btn_rect.left_top(), expanded_size),
+                btn_active_color,
+            )
+        } else {
+            (btn_rect, btn_color)
+        };
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                draw_rect.left_top(),
+                draw_rect.right_top(),
+                draw_rect.left_bottom(),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+        if btn_response.clicked() {
+            self.dock_state[path]
+                .get_leaf_mut()
+                .expect("This node must be a leaf")
+                .tab_bar_hidden = false;
+        }
+
+        let on_button = btn_response.hovered() || btn_response.clicked();
+
+        // right-click context menu to show the tab bar
+        if self.tab_context_menus && !on_button {
+            let show_button = Button::new(
+                &self
+                    .dock_state
+                    .translations
+                    .tab_context_menu
+                    .show_tab_bar_button,
+            );
+            drag_response.context_menu(|ui| {
+                if ui.add(show_button).clicked() {
+                    self.dock_state[path]
+                        .get_leaf_mut()
+                        .expect("This node must be a leaf")
+                        .tab_bar_hidden = false;
+                    ui.close();
+                }
+            });
+        }
+
+        // allow tab to be draggable via the top margin of the tab body
+
+        let drag_enabled = style
+            .tab
+            .tab_body
+            .hidden_tab_bar_drag_height
+            .is_none_or(|h| h > 0.0);
+        if self.draggable_tabs && drag_enabled && !on_button {
+            if drag_response.hovered() {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
+            }
+            let is_being_dragged = ui.ctx().is_being_dragged(drag_id)
+                && ui.input(|i| i.pointer.is_decidedly_dragging());
+            if is_being_dragged {
+                ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
+                let active = self.dock_state[path]
+                    .get_leaf()
+                    .expect("This node must be a leaf")
+                    .active;
+                self.try_initiate_tab_drag(ui, state, path, active);
             }
         }
     }
@@ -329,24 +464,10 @@ impl<Tab> DockArea<'_, Tab> {
                 let response =
                     tabs_ui.interact(response.rect, id.with("dragged"), Sense::click_and_drag());
 
-                if let Some(pointer_pos) = tabs_ui.ctx().pointer_interact_pos() {
-                    let start = *state.drag_start.get_or_insert(pointer_pos);
-                    let delta = pointer_pos - start;
-                    if delta.x.abs() > 30.0 || delta.y.abs() > 6.0 {
-                        tabs_ui
-                            .ctx()
-                            .transform_layer_shapes(layer_id, TSTransform::new(delta, 1.0));
-
-                        tabs_ui.memory_mut(|mem| {
-                            mem.data.insert_temp(
-                                self.id.with("drag_data"),
-                                Some(DragData {
-                                    src: TreeComponent::Tab((path, tab_index).into()),
-                                    rect: self.dock_state[path].rect().unwrap(),
-                                }),
-                            );
-                        });
-                    }
+                if let Some(delta) = self.try_initiate_tab_drag(tabs_ui, state, path, tab_index) {
+                    tabs_ui
+                        .ctx()
+                        .transform_layer_shapes(layer_id, TSTransform::new(delta, 1.0));
                 }
 
                 (response, title_id)
@@ -385,6 +506,13 @@ impl<Tab> DockArea<'_, Tab> {
                         Button::new(&self.dock_state.translations.tab_context_menu.eject_button);
                     let close_button =
                         Button::new(&self.dock_state.translations.tab_context_menu.close_button);
+                    let hide_tab_bar_button = Button::new(
+                        &self
+                            .dock_state
+                            .translations
+                            .tab_context_menu
+                            .hide_tab_bar_button,
+                    );
 
                     response.context_menu(|ui| {
                         let leaf = self.dock_state[path]
@@ -413,6 +541,9 @@ impl<Tab> DockArea<'_, Tab> {
                                 OnCloseResponse::Ignore => (),
                             }
                             ui.close();
+                        }
+                        if self.hidable_tab_bars && ui.add(hide_tab_bar_button).clicked() {
+                            leaf.tab_bar_hidden = true;
                         }
                     });
                 }
@@ -504,6 +635,13 @@ impl<Tab> DockArea<'_, Tab> {
         let (rect, mut response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
 
         response = response.on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                ui.is_enabled(),
+                &self.dock_state.translations.accessibility.add_button,
+            )
+        });
 
         let style = fade_style.unwrap_or_else(|| self.style.as_ref().unwrap());
         let color = if response.hovered() || response.has_focus() {
@@ -537,7 +675,7 @@ impl<Tab> DockArea<'_, Tab> {
             ),
         );
 
-        let popup_id = ui.id().with("tab_add_popup");
+        let popup_id = ui.scope_id().with("tab_add_popup");
         if self.show_add_popup {
             Popup::from_toggle_button_response(&response)
                 .id(popup_id)
@@ -582,6 +720,16 @@ impl<Tab> DockArea<'_, Tab> {
 
         // Whether we're on "secondary button mode" due to modifier keys
         let on_secondary_button = self.is_on_secondary_button(path.surface, ui, &response);
+
+        response.widget_info(|| {
+            let translations = &self.dock_state.translations;
+            let (label, enabled) = if on_secondary_button {
+                (&translations.leaf.close_all_button, !close_window_disabled)
+            } else {
+                (&translations.accessibility.close_all_button, !disabled)
+            };
+            WidgetInfo::labeled(Role::Button, ui.is_enabled() && enabled, label)
+        });
 
         let mut stroke_color = if disabled {
             style.buttons.close_all_tabs_disabled_color
@@ -720,6 +868,18 @@ impl<Tab> DockArea<'_, Tab> {
         // Whether we're on "secondary button mode" due to modifier keys
         let on_secondary_button = self.is_on_secondary_button(path.surface, ui, &response);
 
+        response.widget_info(|| {
+            let translations = &self.dock_state.translations;
+            let label = if on_secondary_button {
+                &translations.leaf.minimize_button
+            } else if collapsed {
+                &translations.accessibility.expand_button
+            } else {
+                &translations.accessibility.collapse_button
+            };
+            WidgetInfo::labeled(Role::Button, ui.is_enabled(), label)
+        });
+
         let color = if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(
                 rect,
@@ -844,6 +1004,32 @@ impl<Tab> DockArea<'_, Tab> {
         );
     }
 
+    /// Checks if a drag has exceeded the movement threshold, and if so,
+    /// stores DragData for the given tab. Returns the drag delta if stored.
+    fn try_initiate_tab_drag(
+        &self,
+        ui: &Ui,
+        state: &mut State,
+        path: NodePath,
+        tab_index: TabIndex,
+    ) -> Option<Vec2> {
+        let pointer_pos = ui.ctx().pointer_interact_pos()?;
+        let start = *state.drag_start.get_or_insert(pointer_pos);
+        let delta = pointer_pos - start;
+        (delta.x.abs() > 30.0 || delta.y.abs() > 6.0).then(|| {
+            ui.memory_mut(|mem| {
+                mem.data.insert_temp(
+                    self.id.with("drag_data"),
+                    Some(DragData {
+                        src: TreeComponent::Tab((path, tab_index).into()),
+                        rect: self.dock_state[path].rect().unwrap(),
+                    }),
+                );
+            });
+            delta
+        })
+    }
+
     fn draw_arrow(collapsed: bool, ui: &mut Ui, color: Color32, arrow_rect: Rect) {
         ui.painter().add(Shape::convex_polygon(
             if collapsed {
@@ -944,6 +1130,7 @@ impl<Tab> DockArea<'_, Tab> {
         fade: Option<&Style>,
     ) -> (Response, Option<Response>) {
         let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
+        let title = label.text().to_owned();
         // Whole-TabStyle knobs, taken before the per-interaction shadowing below.
         let title_text_size = tab_style.text_size;
         let active_underline = tab_style.active_underline;
@@ -979,6 +1166,13 @@ impl<Tab> DockArea<'_, Tab> {
 
         let (_, tab_rect) = ui.allocate_space(vec2(tab_width, ui.available_height()));
         let mut response = ui.interact(tab_rect, id, Sense::click_and_drag());
+        response
+            .widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, &title));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_role(accesskit::Role::Tab);
+            node.set_selected(active);
+            node.clear_toggled();
+        });
         if ui.ctx().dragged_id().is_none() && self.draggable_tabs {
             response = response.on_hover_cursor(CursorIcon::Grab);
         }
@@ -1057,6 +1251,13 @@ impl<Tab> DockArea<'_, Tab> {
             let close_response = ui
                 .interact(close_button_rect, id.with("close-button"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
+            close_response.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    ui.is_enabled(),
+                    &self.dock_state.translations.accessibility.close_button,
+                )
+            });
 
             let color = if close_response.hovered() || close_response.has_focus() {
                 style.buttons.close_tab_active_color
@@ -1146,6 +1347,7 @@ impl<Tab> DockArea<'_, Tab> {
                     self.id.with((path.node, "node")),
                     Sense::drag(),
                 );
+                scroll_bar_handle_response.widget_info(|| WidgetInfo::new(Role::ScrollBar));
 
                 // Coefficient to apply to input displacements so that we move the scroll by the correct amount.
                 let points_to_scroll_coefficient =
@@ -1154,12 +1356,11 @@ impl<Tab> DockArea<'_, Tab> {
                 leaf.scroll -=
                     scroll_bar_handle_response.drag_delta().x * points_to_scroll_coefficient;
 
-                if let Some(pos) = state.last_hover_pos {
-                    if scroll_bar_rect.contains(pos) {
-                        leaf.scroll += ui
-                            .input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x)
-                            * points_to_scroll_coefficient;
-                    }
+                if let Some(pos) = state.last_hover_pos
+                    && scroll_bar_rect.contains(pos)
+                {
+                    leaf.scroll += ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x)
+                        * points_to_scroll_coefficient;
                 }
 
                 // Draw the bar.
@@ -1211,82 +1412,78 @@ impl<Tab> DockArea<'_, Tab> {
             active,
             ..
         } = leaf;
-        if !collapsed {
-            if let Some(tab) = tabs.get_mut(active.0) {
-                if *viewport != body_rect {
-                    *viewport = body_rect;
-                    tab_viewer.on_rect_changed(tab);
-                }
-
-                if ui.input(|i| i.pointer.any_click()) {
-                    if let Some(pos) = state.last_hover_pos {
-                        if body_rect.contains(pos)
-                            && Some(ui.layer_id()) == ui.ctx().layer_id_at(pos)
-                        {
-                            self.new_focused = Some(path);
-                        }
-                    }
-                }
-
-                let (style, fade_factor) =
-                    fade.unwrap_or_else(|| (self.style.as_ref().unwrap(), 1.0));
-                let tabs_styles = tab_viewer.tab_style_override(tab, &style.tab);
-
-                let tabs_style = tabs_styles.as_ref().unwrap_or(&style.tab);
-
-                if tab_viewer.clear_background(tab) {
-                    ui.painter().rect_filled(
-                        body_rect,
-                        tabs_style.tab_body.corner_radius,
-                        tabs_style.tab_body.bg_fill,
-                    );
-                }
-
-                // Construct a new ui with the correct tab id.
-                //
-                // We are forced to use `Ui::new` because other methods (eg: push_id) always mix
-                // the provided id with their own which would cause tabs to change id when moved
-                // from node to node.
-                let id = self.id.with(tab_viewer.id(tab));
-                ui.ctx().check_for_id_clash(id, body_rect, "a tab with id");
-                let ui = &mut Ui::new(
-                    ui.ctx().clone(),
-                    id,
-                    UiBuilder::new().max_rect(body_rect).layer_id(ui.layer_id()),
-                );
-                ui.set_clip_rect(Rect::from_min_max(ui.cursor().min, ui.clip_rect().max));
-
-                // Use initial spacing for ui.
-                ui.spacing_mut().item_spacing = spacing;
-
-                // Offset the background rectangle up to hide the top border behind the clip rect.
-                // To avoid anti-aliasing lines when the stroke width is not divisible by two, we
-                // need to calculate the effective anti-aliased stroke width.
-                let effective_stroke_width = (tabs_style.tab_body.stroke.width / 2.0).ceil() * 2.0;
-                let tab_body_rect = Rect::from_min_max(
-                    ui.clip_rect().min - vec2(0.0, effective_stroke_width),
-                    ui.clip_rect().max,
-                );
-                ui.painter().rect_stroke(
-                    rect_stroke_box(tab_body_rect, tabs_style.tab_body.stroke.width),
-                    tabs_style.tab_body.corner_radius,
-                    tabs_style.tab_body.stroke,
-                    StrokeKind::Inside,
-                );
-
-                ScrollArea::new(tab_viewer.scroll_bars(tab)).show(ui, |ui| {
-                    Frame::new()
-                        .inner_margin(tabs_style.tab_body.inner_margin)
-                        .show(ui, |ui| {
-                            if fade_factor != 1.0 {
-                                fade_visuals(ui.visuals_mut(), fade_factor);
-                            }
-                            let available_rect = ui.available_rect_before_wrap();
-                            ui.expand_to_include_rect(available_rect);
-                            tab_viewer.ui(ui, tab);
-                        });
-                });
+        if !collapsed && let Some(tab) = tabs.get_mut(active.0) {
+            if *viewport != body_rect {
+                *viewport = body_rect;
+                tab_viewer.on_rect_changed(tab);
             }
+
+            if ui.input(|i| i.pointer.any_click())
+                && let Some(pos) = state.last_hover_pos
+                && body_rect.contains(pos)
+                && !tabbar_rect.contains(pos)
+                && Some(ui.layer_id()) == ui.ctx().layer_id_at(pos)
+            {
+                self.new_focused = Some(path);
+            }
+
+            let (style, fade_factor) = fade.unwrap_or_else(|| (self.style.as_ref().unwrap(), 1.0));
+            let tabs_styles = tab_viewer.tab_style_override(tab, &style.tab);
+
+            let tabs_style = tabs_styles.as_ref().unwrap_or(&style.tab);
+
+            if tab_viewer.clear_background(tab) {
+                ui.painter().rect_filled(
+                    body_rect,
+                    tabs_style.tab_body.corner_radius,
+                    tabs_style.tab_body.bg_fill,
+                );
+            }
+
+            // Construct a new ui with the correct tab id.
+            //
+            // We are forced to use `Ui::new` because other methods (eg: push_id) always mix
+            // the provided id with their own which would cause tabs to change id when moved
+            // from node to node.
+            let id = tab_body_id(self.id, path, tab_viewer.id(tab));
+            ui.ctx().check_for_id_clash(id, body_rect, "a tab with id");
+            let ui = &mut Ui::new(
+                ui.ctx().clone(),
+                id,
+                UiBuilder::new().max_rect(body_rect).layer_id(ui.layer_id()),
+            );
+            ui.set_clip_rect(Rect::from_min_max(ui.cursor().min, ui.clip_rect().max));
+
+            // Use initial spacing for ui.
+            ui.spacing_mut().item_spacing = spacing;
+
+            // Offset the background rectangle up to hide the top border behind the clip rect.
+            // To avoid anti-aliasing lines when the stroke width is not divisible by two, we
+            // need to calculate the effective anti-aliased stroke width.
+            let effective_stroke_width = (tabs_style.tab_body.stroke.width / 2.0).ceil() * 2.0;
+            let tab_body_rect = Rect::from_min_max(
+                ui.clip_rect().min - vec2(0.0, effective_stroke_width),
+                ui.clip_rect().max,
+            );
+            ui.painter().rect_stroke(
+                rect_stroke_box(tab_body_rect, tabs_style.tab_body.stroke.width),
+                tabs_style.tab_body.corner_radius,
+                tabs_style.tab_body.stroke,
+                StrokeKind::Inside,
+            );
+
+            ScrollArea::new(tab_viewer.scroll_bars(tab)).show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(tabs_style.tab_body.inner_margin)
+                    .show(ui, |ui| {
+                        if fade_factor != 1.0 {
+                            fade_visuals(ui.visuals_mut(), fade_factor);
+                        }
+                        let available_rect = ui.available_rect_before_wrap();
+                        ui.expand_to_include_rect(available_rect);
+                        tab_viewer.ui(ui, tab);
+                    });
+            });
         }
 
         // change hover destination
@@ -1340,5 +1537,33 @@ impl<Tab> DockArea<'_, Tab> {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_body_id;
+    use crate::{NodeIndex, NodePath, SurfaceIndex};
+    use egui::Id;
+
+    #[test]
+    fn tab_body_ids_differ_between_surfaces() {
+        let dock_area_id = Id::unique("dock-area");
+        let tab_id = Id::unique("same-tab");
+        let node = NodeIndex::root();
+
+        let main = NodePath {
+            surface: SurfaceIndex::main(),
+            node,
+        };
+        let detached = NodePath {
+            surface: SurfaceIndex(1),
+            node,
+        };
+
+        assert_ne!(
+            tab_body_id(dock_area_id, main, tab_id),
+            tab_body_id(dock_area_id, detached, tab_id)
+        );
     }
 }

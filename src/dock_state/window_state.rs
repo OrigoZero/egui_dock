@@ -4,7 +4,11 @@ use egui::{Id, Pos2, Rect, Vec2};
 ///
 /// Doubles as a handle for the surface, allowing the user to set its size and position.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize, serde::Serialize),
+    serde(default)
+)]
 pub struct WindowState {
     /// The [`Rect`] that this window was last taking up.
     screen_rect: Option<Rect>,
@@ -113,8 +117,13 @@ impl WindowState {
         self.minimized
     }
 
-    //the 'static in this case means that the `open` field is always `None`
-    pub(crate) fn create_window(&mut self, id: Id, bounds: Rect) -> egui::Window<'static> {
+    // the 'static in this case means that the `open` field is always `None`
+    pub(crate) fn create_window(
+        &mut self,
+        id: Id,
+        bounds: Rect,
+        frame_height: f32,
+    ) -> egui::Window<'static> {
         let new = self.new;
         let mut window_constructor = egui::Window::new("")
             .id(id)
@@ -128,10 +137,9 @@ impl WindowState {
             window_constructor = window_constructor.fixed_size(size);
         }
         // Reset the height of the window if it is now expanded
-        if new {
-            if let Some(height) = self.expanded_height() {
-                window_constructor = window_constructor.max_height(height).min_height(height);
-            }
+        if new && let Some(height) = self.expanded_height() {
+            let height = height + frame_height;
+            window_constructor = window_constructor.max_height(height).min_height(height);
         }
         self.new = false;
         window_constructor

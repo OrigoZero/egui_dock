@@ -4,12 +4,13 @@ use std::collections::HashSet;
 
 use eframe::NativeOptions;
 use egui::{
-    color_picker::{color_edit_button_srgba, Alpha},
-    vec2, ComboBox, CornerRadius, Panel, Slider, Ui, ViewportBuilder, WidgetText,
+    ComboBox, CornerRadius, Panel, Slider, Ui, ViewportBuilder, WidgetText,
+    color_picker::{Alpha, color_edit_button_srgba},
+    vec2,
 };
 use egui_dock::{
-    tab_viewer::OnCloseResponse, AllowedSplits, DockArea, DockState, NodeIndex, NodePath,
-    OverlayType, Style, SurfaceIndex, TabInteractionStyle, TabViewer,
+    AllowedSplits, DockArea, DockState, NodeIndex, NodePath, OverlayType, Style, SurfaceIndex,
+    TabInteractionStyle, TabViewer, tab_viewer::OnCloseResponse,
 };
 
 /// Adds a widget with a label next to it, can be given an extra parameter in order to show a hover text
@@ -49,7 +50,9 @@ macro_rules! unit_slider {
 }
 
 fn main() -> eframe::Result<()> {
-    std::env::set_var("RUST_BACKTRACE", "1");
+    unsafe {
+        std::env::set_var("RUST_BACKTRACE", "1");
+    }
     let options = NativeOptions {
         viewport: ViewportBuilder::default().with_inner_size(vec2(1024.0, 1024.0)),
         ..Default::default()
@@ -70,6 +73,7 @@ struct MyContext {
     show_close_buttons: bool,
     show_add_buttons: bool,
     draggable_tabs: bool,
+    draggable_separator_junctions: bool,
     show_tab_name_on_hover: bool,
     allowed_splits: AllowedSplits,
     show_leaf_close_all: bool,
@@ -86,6 +90,10 @@ struct MyApp {
 
 impl TabViewer for MyContext {
     type Tab = String;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::unique(tab)
+    }
 
     fn title(&mut self, tab: &mut Self::Tab) -> WidgetText {
         tab.as_str().into()
@@ -140,7 +148,7 @@ impl MyContext {
         if ui.button("Click each year").clicked() {
             self.age += 1;
         }
-        ui.label(format!("Hello '{}', age {}", &self.title, &self.age));
+        ui.label(format!("Hello '{}', age {}", self.title, self.age));
     }
 
     fn style_editor(&mut self, ui: &mut Ui) {
@@ -150,6 +158,10 @@ impl MyContext {
             ui.checkbox(&mut self.show_close_buttons, "Show close buttons");
             ui.checkbox(&mut self.show_add_buttons, "Show add buttons");
             ui.checkbox(&mut self.draggable_tabs, "Draggable tabs");
+            ui.checkbox(
+                &mut self.draggable_separator_junctions,
+                "Draggable separator junctions",
+            );
             ui.checkbox(&mut self.show_tab_name_on_hover, "Show tab name on hover");
             ui.checkbox(
                 &mut self.show_leaf_close_all,
@@ -229,6 +241,20 @@ impl MyContext {
 
                 ui.label("Offset limit:");
                 ui.add(Slider::new(&mut style.separator.extra, 1.0..=300.0));
+                ui.end_row();
+
+                ui.label("Junction merge distance:");
+                ui.add(Slider::new(
+                    &mut style.separator.junction_merge_distance,
+                    0.0..=30.0,
+                ));
+                ui.end_row();
+
+                ui.label("Arrow key step distance:");
+                ui.add(Slider::new(
+                    &mut style.separator.arrow_key_step_distance,
+                    1.0..=64.0,
+                ));
                 ui.end_row();
 
                 ui.label("Idle color:");
@@ -558,6 +584,7 @@ impl Default for MyApp {
             show_close_buttons: true,
             show_add_buttons: false,
             draggable_tabs: true,
+            draggable_separator_junctions: true,
             show_tab_name_on_hover: false,
             allowed_splits: AllowedSplits::default(),
         };
@@ -571,7 +598,7 @@ impl Default for MyApp {
 
 impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        Panel::top("egui_dock::MenuBar").show_inside(ui, |ui| {
+        Panel::top("egui_dock::MenuBar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("View", |ui| {
                     // allow certain tabs to be toggled
@@ -606,6 +633,7 @@ impl eframe::App for MyApp {
             .show_close_buttons(self.context.show_close_buttons)
             .show_add_buttons(self.context.show_add_buttons)
             .draggable_tabs(self.context.draggable_tabs)
+            .draggable_separator_junctions(self.context.draggable_separator_junctions)
             .show_tab_name_on_hover(self.context.show_tab_name_on_hover)
             .allowed_splits(self.context.allowed_splits)
             .show_leaf_close_all_buttons(self.context.show_leaf_close_all)

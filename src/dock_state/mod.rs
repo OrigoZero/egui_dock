@@ -34,6 +34,12 @@ use crate::{
 /// Indexing it with a [`SurfaceIndex`] will yield a [`Tree`] which then contains nodes and tabs.
 ///
 /// [`DockState`] is generic, so you can use any type of data to represent a tab.
+///
+/// # Serialization
+///
+/// `DockState` may be serialized to record the placement of all surfaces.
+///
+/// This does not include serialization of translations.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct DockState<Tab> {
@@ -41,6 +47,7 @@ pub struct DockState<Tab> {
     focused_surface: Option<SurfaceIndex>, // Part of the tree which is in focus.
 
     /// Contains translations of text shown in [`DockArea`](crate::DockArea).
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub translations: Translations,
 }
 
@@ -438,8 +445,8 @@ impl<Tab> DockState<Tab> {
     fn find_empty_surface_index(&self) -> SurfaceIndex {
         // Find the first possible empty surface to insert our window into.
         // Starts at 1 as 0 is always the main surface.
-        for i in 1..self.surfaces.len() {
-            if self.surfaces[i].is_empty() {
+        for (i, surface) in self.surfaces.iter().enumerate().skip(1) {
+            if surface.is_empty() {
                 return SurfaceIndex(i);
             }
         }

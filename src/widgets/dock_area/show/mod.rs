@@ -1,12 +1,9 @@
 use duplicate::duplicate;
-use egui::{
-    pos2, CentralPanel, Color32, Context, CornerRadius, CursorIcon, EventFilter, Frame, Key, Pos2, Rect,
-    Sense, StrokeKind, Ui, Vec2,
-};
+use egui::{Context, Pos2, Rect, Sense, StrokeKind, Ui, Vec2, pos2};
 use paste::paste;
 
 use super::{
-    drag_and_drop::{HoverData, TreeComponent, EDGE_DOCK_FRACTION},
+    drag_and_drop::{EDGE_DOCK_FRACTION, HoverData, TreeComponent},
     state::State,
     tab_removal::TabRemoval,
 };
@@ -14,46 +11,20 @@ use crate::dock_area::tab_removal::ForcedRemoval;
 use crate::tab_viewer::OnCloseResponse;
 use crate::{NodePath, Split};
 use crate::{
-    utils::{expand_to_pixel, fade_dock_style, map_to_pixel},
     AllowedSplits, DockArea, Node, NodeIndex, OverlayType, Style, SurfaceIndex, TabDestination,
     TabViewer,
+    utils::{expand_to_pixel, fade_dock_style, map_to_pixel},
 };
 
 mod leaf;
 mod main_surface;
+mod separator;
 mod window_surface;
 
-impl<Tab> DockArea<'_, Tab> {
-    /// Show the `DockArea` at the top level.
-    ///
-    /// Deprecated: use [`show_inside`](Self::show_inside) instead.
-    /// With eframe 0.34+, implement `App::ui` and call `show_inside` directly:
-    ///
-    /// ```ignore
-    /// fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-    ///     DockArea::new(&mut self.tree)
-    ///         .style(Style::from_egui(ui.style().as_ref()))
-    ///         .show_inside(ui, &mut tab_viewer);
-    /// }
-    /// ```
-    #[inline]
-    #[deprecated = "Use show_inside() instead — with eframe 0.34+, implement App::ui which gives &mut Ui directly"]
-    #[allow(deprecated)]
-    pub fn show(self, ctx: &Context, tab_viewer: &mut impl TabViewer<Tab = Tab>) {
-        CentralPanel::default()
-            .frame(
-                Frame::central_panel(&ctx.global_style())
-                    .inner_margin(0.)
-                    .fill(Color32::TRANSPARENT),
-            )
-            .show(ctx, |ui| {
-                self.show_inside(ui, tab_viewer);
-            });
-    }
+pub(super) use separator::SeparatorAxis;
 
+impl<Tab> DockArea<'_, Tab> {
     /// Shows the docking hierarchy inside a [`Ui`].
-    ///
-    /// See also [`show`](Self::show).
     pub fn show_inside(mut self, ui: &mut Ui, tab_viewer: &mut impl TabViewer<Tab = Tab>) {
         self.style
             .get_or_insert(Style::from_egui(ui.style().as_ref()));
@@ -92,32 +63,39 @@ impl<Tab> DockArea<'_, Tab> {
                 let style = self.style.as_ref().unwrap();
                 state.set_drag_and_drop(source, hover, ui.ctx(), style);
                 let tab_dst = self.show_drag_drop_overlay(ui, &mut state, tab_viewer);
-                if released {
-                    if let Some(destination) = tab_dst {
-                        let source = {
-                            match state.dnd.as_ref().unwrap().drag.src {
-                                TreeComponent::Tab(src) => src,
-                                _ => todo!(
-                                    "collections of tabs, like nodes and surfaces can't be docked (yet)"
-                                ),
-                            }
+                if released && let Some(destination) = tab_dst {
+                    let source = {
+                        match state.dnd.as_ref().unwrap().drag.src {
+                            TreeComponent::Tab(src) => src,
+                            _ => todo!(
+                                "collections of tabs, like nodes and surfaces can't be docked (yet)"
+                            ),
+                        }
+                    };
+                    let edge = state.dnd.as_ref().and_then(|dnd| dnd.hover.edge);
+                    let src_tab_count = self.dock_state[source.node_path()].tabs_count();
+                    self.dock_state.move_tab(source, destination);
+                    // unhide tab bar on the source leaf when a tab is dragged out
+                    if self.hidable_tab_bars
+                        && let Ok(leaf) = self.dock_state.leaf_mut(source.node_path())
+                        && leaf.tabs.len() < src_tab_count
+                        && leaf.tab_bar_hidden
+                    {
+                        leaf.tab_bar_hidden = false;
+                    }
+                    // An edge dock split the root: the new region takes
+                    // the share the overlay previewed. The new leaf is
+                    // the first child of a Left or Above split and the
+                    // second of a Right or Below one.
+                    if let Some(split) = edge {
+                        let share = match split {
+                            Split::Left | Split::Above => EDGE_DOCK_FRACTION,
+                            Split::Right | Split::Below => 1.0 - EDGE_DOCK_FRACTION,
                         };
-                        let edge = state.dnd.as_ref().and_then(|dnd| dnd.hover.edge);
-                        self.dock_state.move_tab(source, destination);
-                        // An edge dock split the root: the new region takes
-                        // the share the overlay previewed. The new leaf is
-                        // the first child of a Left or Above split and the
-                        // second of a Right or Below one.
-                        if let Some(split) = edge {
-                            let share = match split {
-                                Split::Left | Split::Above => EDGE_DOCK_FRACTION,
-                                Split::Right | Split::Below => 1.0 - EDGE_DOCK_FRACTION,
-                            };
-                            if let Some(Node::Horizontal(node) | Node::Vertical(node)) =
-                                self.dock_state.main_surface_mut().root_node_mut()
-                            {
-                                node.fraction = share;
-                            }
+                        if let Some(Node::Horizontal(node) | Node::Vertical(node)) =
+                            self.dock_state.main_surface_mut().root_node_mut()
+                        {
+                            node.fraction = share;
                         }
                     }
                 }
@@ -132,11 +110,10 @@ impl<Tab> DockArea<'_, Tab> {
                 // windows. (This is the inverse of a dock target: no-hover IS
                 // the signal, not a synthetic main-surface hover.)
                 if let TreeComponent::Tab(src) = source.src {
-                    let allowed = if let Node::Leaf(leaf) = &mut self.dock_state[src.node_path()] {
-                        tab_viewer.allowed_in_windows(&mut leaf.tabs[src.tab.0])
-                    } else {
-                        false
-                    };
+                    let allowed = self
+                        .dock_state
+                        .leaf_mut(src.node_path())
+                        .is_ok_and(|leaf| tab_viewer.allowed_in_windows(&mut leaf.tabs[src.tab.0]));
                     if allowed {
                         let pos = state
                             .last_hover_pos
@@ -300,11 +277,11 @@ impl<Tab> DockArea<'_, Tab> {
         hold_time: f32,
         ctx: &Context,
     ) -> Option<SurfaceIndex> {
-        if let Some(dnd_state) = &state.dnd {
-            if dnd_state.is_locked(self.style.as_ref().unwrap(), ctx) {
-                state.window_fade =
-                    Some((ctx.input(|i| i.time), dnd_state.hover.dst.surface_address()));
-            }
+        if let Some(dnd_state) = &state.dnd
+            && dnd_state.is_locked(self.style.as_ref().unwrap(), ctx)
+        {
+            state.window_fade =
+                Some((ctx.input(|i| i.time), dnd_state.hover.dst.surface_address()));
         }
 
         state.window_fade.and_then(|(time, surface)| {
@@ -428,14 +405,19 @@ impl<Tab> DockArea<'_, Tab> {
         // Finally, draw separators so that their "interaction zone" is above
         // bodies (see `SeparatorStyle::extra_interact_width`).
         let fade_style = fade_style.map(|(style, _)| style);
+        let mut separators = Vec::new();
         for node_index in self.dock_state[surf_index].breadth_first_index_iter() {
             let path = NodePath {
                 surface: surf_index,
                 node: node_index,
             };
             if self.dock_state[surf_index][node_index].is_parent() {
-                self.show_separator(ui, path, fade_style);
+                separators.extend(self.show_separator(ui, path, fade_style));
             }
+        }
+
+        if self.draggable_separator_junctions {
+            self.show_separator_junctions(ui, state, surf_index, &separators, fade_style);
         }
     }
 
@@ -477,59 +459,64 @@ impl<Tab> DockArea<'_, Tab> {
         let left_collapsed = self.dock_state[path.left_node()].is_collapsed();
         let right_collapsed = self.dock_state[path.right_node()].is_collapsed();
 
-        if left_collapsed || right_collapsed {
-            if let Node::Vertical(split) = &mut self.dock_state[path.surface][path.node] {
-                let rect = split.rect();
-                debug_assert!(!rect.any_nan() && rect.is_finite());
-                let rect = expand_to_pixel(rect, pixels_per_point);
+        if (left_collapsed || right_collapsed)
+            && let Node::Vertical(split) = &mut self.dock_state[path.surface][path.node]
+        {
+            let rect = split.rect();
+            debug_assert!(!rect.any_nan() && rect.is_finite());
+            let rect = expand_to_pixel(rect, pixels_per_point);
 
-                if left_collapsed {
-                    // EITHER only left collapsed OR left and right both collapsed
-                    let border_y =
-                        rect.min.y + (left_collapsed_count as f32) * style.tab_bar.height;
-                    let left_separator_border = map_to_pixel(
-                        border_y - style.separator.width * 0.5,
-                        pixels_per_point,
-                        f32::round,
-                    );
-                    let right_separator_border = map_to_pixel(
-                        border_y + style.separator.width * 0.5,
-                        pixels_per_point,
-                        f32::round,
-                    );
-                    let left = rect
-                        .intersect(Rect::everything_above(left_separator_border))
-                        .intersect(max_rect);
-                    let right = rect
-                        .intersect(Rect::everything_below(right_separator_border))
-                        .intersect(max_rect);
-                    self.dock_state[path.left_node()].set_rect(left);
-                    self.dock_state[path.right_node()].set_rect(right);
-                } else {
-                    // Only right collapsed
-                    let border_y =
-                        rect.max.y - (right_collapsed_count as f32) * style.tab_bar.height;
-                    let left_separator_border = map_to_pixel(
-                        border_y - style.separator.width * 0.5,
-                        pixels_per_point,
-                        f32::round,
-                    );
-                    let right_separator_border = map_to_pixel(
-                        border_y + style.separator.width * 0.5,
-                        pixels_per_point,
-                        f32::round,
-                    );
-                    let left = rect
-                        .intersect(Rect::everything_above(left_separator_border))
-                        .intersect(max_rect);
-                    let right = rect
-                        .intersect(Rect::everything_below(right_separator_border))
-                        .intersect(max_rect);
-                    self.dock_state[path.left_node()].set_rect(left);
-                    self.dock_state[path.right_node()].set_rect(right);
-                }
-                return;
+            // A subtree of `n` collapsed leaves stacks `n` tab bars with `n - 1` separators
+            // between them; the half separator is the one straddling `border_y` itself.
+            let collapsed_height = |leaf_count: i32| {
+                leaf_count as f32 * style.tab_bar.height
+                    + (leaf_count as f32 - 0.5) * style.separator.width
+            };
+
+            if left_collapsed {
+                // EITHER only left collapsed OR left and right both collapsed
+                let border_y = rect.min.y + collapsed_height(left_collapsed_count);
+                let left_separator_border = map_to_pixel(
+                    border_y - style.separator.width * 0.5,
+                    pixels_per_point,
+                    f32::round,
+                );
+                let right_separator_border = map_to_pixel(
+                    border_y + style.separator.width * 0.5,
+                    pixels_per_point,
+                    f32::round,
+                );
+                let left = rect
+                    .intersect(Rect::everything_above(left_separator_border))
+                    .intersect(max_rect);
+                let right = rect
+                    .intersect(Rect::everything_below(right_separator_border))
+                    .intersect(max_rect);
+                self.dock_state[path.left_node()].set_rect(left);
+                self.dock_state[path.right_node()].set_rect(right);
+            } else {
+                // Only right collapsed
+                let border_y = rect.max.y - collapsed_height(right_collapsed_count);
+                let left_separator_border = map_to_pixel(
+                    border_y - style.separator.width * 0.5,
+                    pixels_per_point,
+                    f32::round,
+                );
+                let right_separator_border = map_to_pixel(
+                    border_y + style.separator.width * 0.5,
+                    pixels_per_point,
+                    f32::round,
+                );
+                let left = rect
+                    .intersect(Rect::everything_above(left_separator_border))
+                    .intersect(max_rect);
+                let right = rect
+                    .intersect(Rect::everything_below(right_separator_border))
+                    .intersect(max_rect);
+                self.dock_state[path.left_node()].set_rect(left);
+                self.dock_state[path.right_node()].set_rect(right);
             }
+            return;
         }
 
         duplicate! {
@@ -568,119 +555,6 @@ impl<Tab> DockArea<'_, Tab> {
 
                 self.dock_state[path.left_node()].set_rect(left);
                 self.dock_state[path.right_node()].set_rect(right);
-            }
-        }
-    }
-
-    fn show_separator(&mut self, ui: &mut Ui, path: NodePath, fade_style: Option<&Style>) {
-        assert!(self.dock_state[path.surface][path.node].is_parent());
-
-        // If either of the children is collapsed, we don't want the user to interact with the separator
-        if (self.dock_state[path.left_node()].is_collapsed()
-            || self.dock_state[path.right_node()].is_collapsed())
-            && self.dock_state[path.surface][path.node].is_vertical()
-        {
-            return;
-        }
-
-        let style = fade_style.unwrap_or_else(|| self.style.as_ref().unwrap());
-        let pixels_per_point = ui.ctx().pixels_per_point();
-
-        duplicate! {
-            [
-                orientation   dim_point  dim_size;
-                [Horizontal]  [x]        [width];
-                [Vertical]    [y]        [height];
-            ]
-            if let Node::orientation(split) = &mut self.dock_state[path.surface][path.node] {
-                let rect = split.rect;
-                let mut separator = rect;
-
-                let midpoint = rect.min.dim_point + rect.dim_size() * split.fraction;
-                separator.min.dim_point = midpoint - style.separator.width * 0.5;
-                separator.max.dim_point = midpoint + style.separator.width * 0.5;
-
-                let mut expand = Vec2::ZERO;
-                expand.dim_point += style.separator.extra_interact_width / 2.0;
-                let interact_rect = separator.expand2(expand);
-
-                let response = ui.allocate_rect(interact_rect, Sense::click_and_drag())
-                    .on_hover_and_drag_cursor(paste!{ CursorIcon::[<Resize orientation>]});
-
-                let should_respond_to_arrow_keys = ui.input(|i| i.modifiers.command || i.modifiers.shift);
-
-                if response.has_focus() {
-                    // Prevent the default behaviour of removing focus from the separators when the
-                    // arrow keys are pressed
-                    ui.memory_mut(|m| m.set_focus_lock_filter(response.id, EventFilter {
-                        horizontal_arrows: should_respond_to_arrow_keys,
-                        vertical_arrows: should_respond_to_arrow_keys,
-                        tab: false,
-                        escape: false
-                    }));
-                }
-
-                let arrow_key_offset = if response.has_focus() && should_respond_to_arrow_keys {
-                    if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                        Some(egui::vec2(0., -16.))
-                    } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                        Some(egui::vec2(0., 16.))
-                    } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                        Some(egui::vec2(-16., 0.))
-                    } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-                        Some(egui::vec2(16., 0.))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let midpoint = rect.min.dim_point + rect.dim_size() * split.fraction;
-                separator.min.dim_point = map_to_pixel(
-                    midpoint - style.separator.width * 0.5,
-                    pixels_per_point,
-                    f32::round,
-                );
-                separator.max.dim_point = map_to_pixel(
-                    midpoint + style.separator.width * 0.5,
-                    pixels_per_point,
-                    f32::round,
-                );
-
-                let color = if response.dragged() {
-                    style.separator.color_dragged
-                } else if response.hovered() || response.has_focus() {
-                    style.separator.color_hovered
-                } else {
-                    style.separator.color_idle
-                };
-
-                ui.painter().rect_filled(separator, CornerRadius::ZERO, color);
-
-                // Update 'fraction' interaction after drawing separator,
-                // otherwise it may overlap on other separator / bodies when
-                // shrunk fast.
-                //
-                // Editor patch: `style.separator.extra` bounds how close a
-                // DRAG may bring a separator to either end of the node it
-                // splits, so the clamp it produces applies to the fraction a
-                // drag arrives at. `extra` is a fixed length, so the share it
-                // bounds out of a node grows as that node shortens; the stored
-                // fraction is the arrangement itself, and a frame that moved
-                // no separator leaves it where it stands.
-                let range = rect.max.dim_point - rect.min.dim_point;
-                let delta = arrow_key_offset.unwrap_or(response.drag_delta()).dim_point;
-                if range > 0.0 && delta != 0.0 {
-                    let min = (style.separator.extra / range).min(1.0);
-                    let max = 1.0 - min;
-                    let (min, max) = (min.min(max), max.max(min));
-                    split.fraction = (split.fraction + delta / range).clamp(min, max);
-                }
-
-                if response.double_clicked() {
-                    split.fraction = 0.5;
-                }
             }
         }
     }

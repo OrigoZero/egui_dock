@@ -1,8 +1,9 @@
 use std::ops::BitOrAssign;
 
 use egui::{
-    emath::{inverse_lerp, GuiRounding},
-    vec2, Context, Id, LayerId, NumExt, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2,
+    Context, Id, LayerId, NumExt, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2,
+    emath::{GuiRounding, inverse_lerp},
+    vec2,
 };
 
 use crate::{
@@ -79,7 +80,7 @@ impl TreeComponent {
 }
 
 fn make_overlay_painter(ui: &Ui) -> Painter {
-    let id = Id::new("overlay");
+    let id = Id::unique("overlay");
     let layer_id = LayerId::new(Order::Foreground, id);
     ui.ctx().layer_painter(layer_id)
 }
@@ -266,10 +267,9 @@ impl DragDropState {
                         pointer,
                         style,
                         Some(split),
-                    ) {
-                        if let TreeComponent::Node(path) = self.hover.dst {
-                            destination = Some(TabDestination::Node(path, TabInsert::Split(split)))
-                        }
+                    ) && let TreeComponent::Node(path) = self.hover.dst
+                    {
+                        destination = Some(TabDestination::Node(path, TabInsert::Split(split)))
                     }
                 }
             }
